@@ -6,4 +6,5 @@ __pycache__/
 .env
 downloads/
 saved_logos/
+remove_targets/
 .DS_Store
