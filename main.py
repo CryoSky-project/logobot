@@ -52,6 +52,81 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
+from aiogram.methods.base import Response
+from pydantic import ValidationError
+
+
+class CompatAiohttpSession(AiohttpSession):
+    """Local Bot API va yangi aiogram versiyalari o'rtasidagi javob (Response[BotFullInfo] va b.) mosligini ta'minlaydi."""
+
+    def check_response(
+        self, bot: Bot, method: Any, status_code: int, content: str
+    ) -> Any:
+        try:
+            return super().check_response(bot=bot, method=method, status_code=status_code, content=content)
+        except Exception as orig_err:
+            try:
+                json_data = self.json_loads(content)
+            except Exception:
+                raise orig_err
+
+            if not (200 <= status_code <= 226) or not isinstance(json_data, dict) or not json_data.get("ok"):
+                raise orig_err
+
+            result = json_data.get("result")
+            if isinstance(result, dict) and getattr(method, "__api_method__", "") == "getMe":
+                result.setdefault("needs_inline_query_location", False)
+                result.setdefault("has_topic_sidebar", False)
+                result.setdefault("can_connect_to_business", False)
+                result.setdefault("has_main_web_app", False)
+                result.setdefault("has_topics_enabled", False)
+                result.setdefault("allows_users_to_create_topics", False)
+                result.setdefault("can_manage_bots", False)
+                result.setdefault("supports_join_request_queries", False)
+                result.setdefault("supports_guest_queries", False)
+                if "active_usernames" not in result and result.get("username"):
+                    result["active_usernames"] = [result["username"]]
+
+            response_type = Response[method.__returning__]  # type: ignore
+            for _ in range(6):
+                try:
+                    return response_type.model_validate(json_data, context={"bot": bot})
+                except ValidationError as verr:
+                    patched = False
+                    for err in verr.errors():
+                        loc = err.get("loc") or ()
+                        if not loc:
+                            continue
+                        target = json_data
+                        for key in loc[:-1]:
+                            if isinstance(target, dict) and key in target:
+                                target = target[key]
+                            elif isinstance(target, list) and isinstance(key, int) and 0 <= key < len(target):
+                                target = target[key]
+                            else:
+                                target = None
+                                break
+                        if not isinstance(target, dict):
+                            continue
+                        last_key = loc[-1]
+                        if not isinstance(last_key, str):
+                            continue
+                        etype = err.get("type", "")
+                        if etype == "missing" and last_key not in target:
+                            target[last_key] = False
+                            patched = True
+                        elif etype == "list_type" and target.get(last_key) is False:
+                            target[last_key] = []
+                            patched = True
+                        elif etype == "int_type" and target.get(last_key) is False:
+                            target[last_key] = 0
+                            patched = True
+                        elif etype == "string_type" and target.get(last_key) is False:
+                            target[last_key] = ""
+                            patched = True
+                    if not patched:
+                        raise orig_err
+            raise orig_err
 
 logging.basicConfig(level=logging.WARNING)
 
@@ -2120,7 +2195,7 @@ def main():
         is_local = os.getenv("IS_LOCAL", "").lower() in ("true", "1", "yes")
         if api_url:
             for attempt in range(1, 6):
-                test_session = AiohttpSession(
+                test_session = CompatAiohttpSession(
                     api=TelegramAPIServer.from_base(api_url, is_local=is_local),
                     timeout=15
                 )
@@ -2144,13 +2219,13 @@ def main():
         ACTIVE_API_LIMIT_MB = 2000 if use_local else 50
 
         if use_local:
-            _session = AiohttpSession(
+            _session = CompatAiohttpSession(
                 api=TelegramAPIServer.from_base(api_url, is_local=is_local),
                 timeout=3600
             )
             _bot = Bot(token=BOT_TOKEN, session=_session)
         else:
-            _session = AiohttpSession(timeout=3600)
+            _session = CompatAiohttpSession(timeout=3600)
             _bot = Bot(token=BOT_TOKEN, session=_session)
             print("Standart Telegram API ishlatilmoqda (Max 20/50 MB).", flush=True)
 
